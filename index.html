@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>声笔 AcouWrite 网页版 — 听笔声还原手写</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#17150f;color:#f2eee4}
+  header{padding:20px 16px 8px;text-align:center} h1{margin:0;font-size:26px} header p{color:#b8b09a;margin:8px 0 0;font-size:14px}
+  main{max-width:760px;margin:0 auto;padding:12px 16px 40px}
+  .card{background:#221f16;border:1px solid #3a3524;border-radius:16px;padding:16px;margin:12px 0}
+  button{background:#b43f28;color:#fff;border:0;border-radius:999px;padding:12px 22px;font-size:16px;cursor:pointer}
+  button:disabled{opacity:.45} button.ghost{background:#3a3524}
+  canvas{width:100%;height:300px;background:#f2eee4;border-radius:12px;display:block}
+  #wave{height:90px;background:#221f16;border:1px solid #3a3524}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center}
+  .big{font-size:44px;text-align:center;min-height:56px;font-weight:700}
+  .hint{color:#b8b09a;font-size:13px;line-height:1.7}
+  select,input{background:#17150f;color:#f2eee4;border:1px solid #3a3524;border-radius:10px;padding:10px;font-size:16px}
+  .meter{height:10px;background:#3a3524;border-radius:99px;overflow:hidden}.meter i{display:block;height:100%;width:0;background:#e0a458;transition:width .05s}
+</style>
+</head>
+<body>
+<header><h1>声笔 · 听笔声还原手写</h1>
+<p>把手机/平板放在纸边，点开始，在纸上写字——它听笔尖刮纸的声音，分笔、画出笔迹估算。</p></header>
+<main>
+  <div class="card">
+    <div class="row">
+      <button id="startBtn">开始听</button>
+      <button id="clearBtn" class="ghost">清空</button>
+    </div>
+    <p class="hint" id="status">还没开始。需要允许麦克风（浏览器会弹窗）。环境越安静、设备离纸越近，效果越好。</p>
+    <div class="meter"><i id="level"></i></div>
+  </div>
+  <div class="card"><canvas id="wave" width="700" height="90"></canvas></div>
+  <div class="card">
+    <canvas id="pad" width="700" height="300"></canvas>
+    <p class="hint" id="strokeInfo">笔迹估算会画在这里（按每一笔的时长、响度、音色变化推测走向，是估算不是照片）。</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">认字（先教它，再让它认）</h3>
+    <p class="hint">听声音认字必须先学你的笔迹：选一个字 → 点「教它」→ 在纸上写这个字 → 点「写完了」。每个字教 2~3 次。教好后点「让它认」，写完点「写完了」，它会猜你写的是哪个。样本只存在你自己浏览器里。</p>
+    <div class="row">
+      <select id="teachChar"></select>
+      <button id="teachBtn" class="ghost">教它</button>
+      <button id="recogBtn" class="ghost">让它认</button>
+      <button id="doneBtn" disabled>写完了</button>
+    </div>
+    <div class="big" id="result"></div>
+    <p class="hint" id="sampleInfo"></p>
+  </div>
+  <p class="hint">原理参考开源项目 AcouWrite（声学手写识别）与 WritingHacker：笔尖刮纸声的频谱随笔画方向、速度、压力变化。本页全部计算在浏览器本地完成，不上传录音。</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const chars="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+chars.forEach(c=>{const o=document.createElement("option");o.value=o.textContent=c;$("teachChar").appendChild(o)});
+let samples={}; try{samples=JSON.parse(localStorage.getItem("acouSamples")||"{}")}catch(e){}
+function sampleInfo(){const n=Object.values(samples).reduce((a,b)=>a+b.length,0);
+  $("sampleInfo").textContent=n?("已学样本 "+n+" 个，覆盖 "+Object.keys(samples).length+" 个字。"):"还没学过任何字，先教它几个。";}
+sampleInfo();
+
+let audioCtx,analyser,stream,running=false,mode=null; // mode: teach/recog/null
+let frames=[],curStroke=null,strokes=[],noiseFloor=0.01,penDown=false,lastDown=0;
+let drawX=60,drawY=150,angle=0;
+const pad=$("pad").getContext("2d"); pad.lineCap="round";
+function resetPad(){pad.fillStyle="#f2eee4";pad.fillRect(0,0,700,300);drawX=60;drawY=150;angle=0}
+resetPad();
+$("clearBtn").onclick=()=>{resetPad();strokes=[];$("result").textContent="";$("strokeInfo").textContent="已清空，继续写吧。"};
+
+async function start(){
+  if(running)return;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
+  catch(e){$("status").textContent="麦克风没开成：请允许麦克风权限，再点一次开始。";return}
+  audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=audioCtx.createMediaStreamSource(stream);
+  analyser=audioCtx.createAnalyser(); analyser.fftSize=2048; analyser.smoothingTimeConstant=0.55;
+  const hp=audioCtx.createBiquadFilter(); hp.type="highpass"; hp.frequency.value=1200;
+  src.connect(hp); hp.connect(analyser);
+  running=true; $("startBtn").textContent="正在听…"; $("startBtn").disabled=true;
+  $("status").textContent="正在听。先安静 1 秒让它摸清底噪，然后在纸上写字。";
+  calibrate(); loop();
+}
+$("startBtn").onclick=start;
+
+function features(){
+  const f=new Float32Array(analyser.frequencyBinCount);
+  analyser.getFloatFrequencyData(f);
+  const sr=audioCtx.sampleRate, bin=sr/2/f.length;
+  const bands=[[1200,2500],[2500,4500],[4500,7000],[7000,10000],[10000,15000]];
+  const out=bands.map(([lo,hi])=>{
+    let s=0,n=0; for(let i=Math.floor(lo/bin);i<Math.min(f.length,hi/bin);i++){s+=Math.pow(10,f[i]/20);n++}
+    return n?s/n:0;
+  });
+  const energy=out.reduce((a,b)=>a+b,0);
+  const centroid=out.reduce((a,b,i)=>a+b*(i+1),0)/(energy||1e-9);
+  return {bands:out.map(v=>energy?v/energy:0),energy,centroid,t:performance.now()};
+}
+function calibrate(){let vals=[],t0=performance.now();
+  (function c(){const ft=features();vals.push(ft.energy);
+    if(performance.now()-t0<1000)requestAnimationFrame(c);
+    else{vals.sort((a,b)=>a-b);noiseFloor=Math.max(vals[Math.floor(vals.length*0.8)]*2.2,1e-5);
+      $("status").textContent="底噪摸清了，开始写吧。写一笔停一下，它会分笔。";}})();
+}
+const wave=$("wave").getContext("2d"); let waveHist=new Array(140).fill(0);
+function loop(){
+  if(!running)return; requestAnimationFrame(loop);
+  const ft=features();
+  const lvl=Math.min(1,ft.energy/(noiseFloor*14));
+  $("level").style.width=(lvl*100)+"%";
+  waveHist.push(lvl);waveHist.shift();
+  wave.fillStyle="#221f16";wave.fillRect(0,0,700,90);wave.fillStyle="#e0a458";
+  waveHist.forEach((v,i)=>wave.fillRect(i*5,90-v*86,3,v*86));
+  const active=ft.energy>noiseFloor;
+  if(mode)frames.push(ft);
+  if(active&&!penDown){penDown=true;lastDown=ft.t;curStroke={start:ft.t,frames:[],x:drawX,y:drawY};
+    angle=(ft.centroid-2.6)*0.9;}
+  if(active&&penDown&&curStroke){
+    curStroke.frames.push(ft);
+    const speed=1.2+lvl*5;
+    angle+=(ft.centroid-2.8)*0.045;
+    const nx=Math.max(20,Math.min(680,drawX+Math.cos(angle)*speed));
+    const ny=Math.max(20,Math.min(280,drawY+Math.sin(angle)*speed));
+    pad.strokeStyle="#26221a";pad.lineWidth=2+lvl*4;
+    pad.beginPath();pad.moveTo(drawX,drawY);pad.lineTo(nx,ny);pad.stroke();
+    drawX=nx;drawY=ny;
+  }
+  if(!active&&penDown&&ft.t-lastDown>90){
+    penDown=false;
+    if(curStroke&&curStroke.frames.length>2){strokes.push(curStroke);
+      $("strokeInfo").textContent="已听到 "+strokes.length+" 笔。";
+      drawX+=26; if(drawX>620){drawX=60;drawY+=70;if(drawY>260)drawY=60;}
+    }
+    curStroke=null;
+  }
+  if(active)lastDown=ft.t;
+}
+function summarize(fr){
+  // keep only active frames, resample to 24 steps of band ratios + energy shape
+  const act=fr.filter(f=>f.energy>noiseFloor*0.8);
+  if(act.length<4)return null;
+  const maxE=Math.max(...act.map(f=>f.energy));
+  const seq=[];
+  for(let i=0;i<24;i++){
+    const f=act[Math.min(act.length-1,Math.floor(i*act.length/24))];
+    seq.push([...f.bands,f.energy/maxE,f.centroid/5]);
+  }
+  return {seq,dur:(act[act.length-1].t-act[0].t)/1000,strokes:countStrokes(act)};
+}
+function countStrokes(act){let n=1;for(let i=1;i<act.length;i++)if(act[i].t-act[i-1].t>160)n++;return n}
+function dist(a,b){
+  let s=0;for(let i=0;i<24;i++)for(let j=0;j<7;j++){const d=a.seq[i][j]-b.seq[i][j];s+=d*d}
+  s+=Math.pow(Math.min(2,Math.abs(a.dur-b.dur)),2)*0.6;
+  s+=Math.pow(a.strokes-b.strokes,2)*0.35;
+  return Math.sqrt(s);
+}
+function begin(m){ if(!running){$("status").textContent="先点「开始听」开麦克风。";return}
+  mode=m;frames=[];$("doneBtn").disabled=false;$("result").textContent="";
+  $("status").textContent=m==="teach"?("现在在纸上写「"+$("teachChar").value+"」，写完点「写完了」。"):"现在在纸上写一个它学过的字，写完点「写完了」。";
+}
+$("teachBtn").onclick=()=>begin("teach");
+$("recogBtn").onclick=()=>begin("recog");
+$("doneBtn").onclick=()=>{
+  const sum=summarize(frames); const m=mode; mode=null; $("doneBtn").disabled=true;
+  if(!sum){$("status").textContent="没听到写字声，离纸近一点、写重一点再试。";return}
+  if(m==="teach"){const c=$("teachChar").value;(samples[c]=samples[c]||[]).push(sum);
+    if(samples[c].length>6)samples[c].shift();
+    localStorage.setItem("acouSamples",JSON.stringify(samples));sampleInfo();
+    $("result").textContent=c;$("status").textContent="学会了「"+c+"」（第 "+samples[c].length+" 个样本）。再教几次更准，或换个字。";
+  }else{
+    let best=null;
+    for(const[c,list]of Object.entries(samples))for(const s of list){
+      const d=dist(sum,s); if(!best||d<best.d)best={c,d};}
+    if(!best){$("status").textContent="它还没学过字，先教它。";return}
+    $("result").textContent=best.c;
+    $("status").textContent="它猜你写的是「"+best.c+"」（相似距离 "+best.d.toFixed(2)+"，越小越像）。猜错了就把这个字再教它一次。";
+  }
+};
+</script>
+</body>
+</html>
